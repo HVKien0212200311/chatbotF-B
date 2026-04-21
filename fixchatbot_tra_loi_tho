@@ -1,0 +1,66 @@
+# Báo cáo Debug & Kế Hoạch Sửa Lỗi LangGraph (Agentic RAG)
+
+Mục tiêu: Khắc phục triệt để hiện tượng Chatbot trả về "dữ liệu thô" (Raw Tool Markdown) thay vì ngôn ngữ tự nhiên từ LLM.
+
+## Phân Tích & Xác Định Nguyên Nhân (Debug Report)
+
+### 1. LangGraph Workflow Hiện Tại & Graph Edges
+Qua kiểm tra file `workflows/graph.py` và `workflows/nodes.py`, kiến trúc đồ thị (Graph) được thiết lập theo dạng **Tuyến tính một chiều (Linear Pipeline)** thay vì vòng lặp Agent (Agentic Loop).
+- **Luồng hiện tại (Linear):**
+  `User` → `core_agent` → `tool_executor` → `generate_response` → `output_guard` → `END`
+- **Edges:**
+  ```python
+  workflow.add_edge(NODE_CORE_AGENT, NODE_TOOL_EXECUTOR)
+  workflow.add_edge(NODE_TOOL_EXECUTOR, NODE_GENERATE_RESPONSE)
+  workflow.add_edge(NODE_GENERATE_RESPONSE, NODE_OUTPUT_GUARD)
+  ```
+> [!WARNING] Vấn đề thiết kế (Graph Flow Bug)
+> Sự khác biệt lớn nhất so với chuẩn Agentic LangGraph là `tool_executor` **KHÔNG** quay ngược lại `core_agent` (không có edge `tools -> agent`). Mà nó đẩy thẳng dữ liệu vào một node tĩnh tên là `generate_response_node`. Mặc dù điều này giúp dễ kiểm soát, nhưng node `generate_response_node` lại đang dính lỗi.
+
+### 2. Tool Output Format
+Tại `tools/menu_rag_tool.py`:
+- Đầu ra của hàm `menu_rag_tool(query)` trả về chuỗi Markdown đã format sẵn của RAG:
+  `"🍽️ [1] Phở Bò...\n📂 Danh mục:...\n💰 Giá:...\n📝 Mô tả..."`
+- RAG Default k (Sắp xếp Top): Hiện tại `top_k=5`. Do đó nó trả 1 cục text khổng lồ chứa 5 món ăn.
+
+### 3. Vấn Đề tại `generate_response_node` (Root Cause)
+Nguyên nhân gốc rễ (Bug) nằm ở file `workflows/nodes.py`, hàm `_synthesize_response`. 
+Nó đang được code cứng (hard-code) để **nối ghép chuỗi thuần túy (String Concatenation)** các output của Tool lại với nhau thay vì dùng LLM để nội suy!
+
+```python
+# Code hiện tại đang gây lỗi (Dòng 504)
+successful_outputs = [o for o in tool_outputs if o.get("success")]
+if successful_outputs:
+    for output in successful_outputs:
+        parts.append(output.get("result", "")) # <-- KẾT QUẢ THÔ BỊ DÁN THẲNG VÀO ĐÂY
+...
+return "\n".join(parts)
+```
+Khối logic LLM thực sự thì lại đang bị comment out (ẩn đi) dưới dòng chữ `# LLM UPGRADE PATH:`. 
+
+### 4. System Prompt Phân Tích
+File `agents/prompts.py` (biến `RESPONSE_GENERATION_PROMPT`) chứa chỉ dẫn cực kỳ tốt cho LLM ("Trả lời ngắn gọn, đúng trọng tâm", "Không bịa tên món", "Có emoji"). Tuy nhiên, do Node 7 (`generate_response`) không hoạt động, đoạn prompt này hoàn toàn chưa từng được gọi trong thực tế!
+
+---
+
+## Đề Xuất Cách Sửa Chữa (Action Plan)
+
+Để giải quyết triệt để, chúng ta cần "kích hoạt bộ não tổng hợp" tại Node cuối, cụ thể là:
+
+### Sửa đổi File: `workflows/nodes.py`
+#### [MODIFY] `workflows/nodes.py`
+*   **Bật LLM Synthesis:** Xóa các dòng comment ở khối "LLM UPGRADE PATH" bên trong hàm `_synthesize_response`.
+*   **Cập nhật logic `generate_response_node`:** 
+    1. Kiểm tra cấu hình `OPENAI_API_KEY` (`from app.config import get_settings`).
+    2. Nếu có Key, truyền toàn bộ `tool_outputs`, `context` vào `RESPONSE_GENERATION_PROMPT`.
+    3. Trị gọi `ChatOpenAI(model="gpt-4o-mini").invoke(...)` để tổng hợp văn phong loài người.
+    4. Nếu không có Key (Local/Offline mode), Fallback về cách string concat ráp nối văn bản như cũ.
+*   **Thêm Logging Debugging:** Thêm các câu lệnh Logger chính xác:
+    - Bắt sự kiện `[RAG_RESULTS]` chứa items.
+    - Cắm `[TOOL_OUTPUT]` trước khi tổng hợp.
+    - Cắm `[LLM_RESPONSE]` sau khi tổng hợp để dễ Trace.
+
+## User Review Required
+
+Bạn có đồng ý với phát hiện lỗi tại `_synthesize_response` và kế hoạch kích hoạt LLM Synthesis phía trên không? 
+Khi bạn Approve, tôi sẽ tiến hành cập nhật tệp `nodes.py` ngay lập tức!
